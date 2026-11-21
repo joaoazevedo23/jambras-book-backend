@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   HttpException,
   HttpStatus,
@@ -252,10 +253,36 @@ export class BooksService {
   async updateShelf(userId: string, bookId: string, dto: UpdateUserBookDto) {
     await this.findById(bookId);
 
+    const existing = await this.prisma.userBook.findUnique({
+      where: {
+        userId_bookId: { userId, bookId },
+      },
+    });
+
     const now = new Date();
-    const finishedAt =
-      dto.status === UserBookStatus.COMPLETED ? now : undefined;
-    const startedAt = dto.status === UserBookStatus.READING ? now : undefined;
+
+    // Regras de transição de status:
+    // - startedAt: preserva o valor existente; quando ausente, é definido na
+    //   primeira transição para READING (WANT_TO_READ→READING, PAUSED→READING,
+    //   COMPLETED→READING). Repetir READING nunca o sobrescreve. Rebaixar para
+    //   WANT_TO_READ limpa o início, pois o status significa "não iniciado".
+    // - finishedAt: definido quando o livro é concluído sem data anterior
+    //   (inclui reconclusão após reabertura) e limpo sempre que o status
+    //   resultante não é COMPLETED.
+    let startedAt: Date | null | undefined;
+    let finishedAt: Date | null | undefined;
+
+    if (dto.status !== undefined) {
+      startedAt =
+        dto.status === UserBookStatus.WANT_TO_READ
+          ? null
+          : (existing?.startedAt ??
+            (dto.status === UserBookStatus.READING ? now : undefined));
+      finishedAt =
+        dto.status === UserBookStatus.COMPLETED
+          ? (existing?.finishedAt ?? now)
+          : null;
+    }
 
     return this.prisma.userBook.upsert({
       where: {
@@ -269,13 +296,12 @@ export class BooksService {
         currentChapter: dto.currentChapter ?? 0,
         rating: dto.rating,
         review: dto.review,
-        startedAt,
-        finishedAt,
+        startedAt: dto.status === UserBookStatus.READING ? now : undefined,
+        finishedAt: dto.status === UserBookStatus.COMPLETED ? now : undefined,
       },
       update: {
         ...dto,
-        ...(startedAt && { startedAt }),
-        ...(finishedAt && { finishedAt }),
+        ...(dto.status !== undefined && { startedAt, finishedAt }),
       },
       include: {
         book: true,
@@ -328,18 +354,64 @@ export class BooksService {
       throw new NotFoundException('Livro não encontrado na sua estante');
     }
 
+    // Livro concluído não aceita novas sessões: a releitura exige a
+    // reabertura explícita via PATCH /books/:id/shelf (status=READING),
+    // que limpa finishedAt — verificado antes de qualquer escrita.
+    if (userBook.status === UserBookStatus.COMPLETED) {
+      throw new BadRequestException(
+        'Livro já concluído. Reabra a leitura em PATCH /books/:id/shelf com status=READING para registrar novas sessões',
+      );
+    }
+
+    const mode = dto.mode ?? TrackingMode.PAGES;
+
     const startPage = dto.startPage ?? userBook.currentPage;
     const endPage = dto.endPage ?? startPage;
-    const pagesRead = Math.max(0, endPage - startPage);
 
     const startChapter = dto.startChapter ?? userBook.currentChapter;
     const endChapter = dto.endChapter ?? startChapter;
-    const chaptersRead = Math.max(0, endChapter - startChapter);
+
+    if (endPage < startPage) {
+      throw new BadRequestException(
+        'A página final não pode ser menor que a página inicial',
+      );
+    }
+    if (endChapter < startChapter) {
+      throw new BadRequestException(
+        'O capítulo final não pode ser menor que o capítulo inicial',
+      );
+    }
+
+    // Os limites físicos do livro são aplicados apenas à dimensão
+    // correspondente ao modo declarado da sessão: valores acima do total
+    // nunca podem ser gravados, e nenhum limite é inventado quando o total
+    // é desconhecido (pageCount/chapterCount nulos).
+    if (
+      mode === TrackingMode.PAGES &&
+      userBook.book.pageCount != null &&
+      endPage > userBook.book.pageCount
+    ) {
+      throw new BadRequestException(
+        `A página final não pode exceder o total de páginas do livro (${userBook.book.pageCount})`,
+      );
+    }
+    if (
+      mode === TrackingMode.CHAPTERS &&
+      userBook.book.chapterCount != null &&
+      endChapter > userBook.book.chapterCount
+    ) {
+      throw new BadRequestException(
+        `O capítulo final não pode exceder o total de capítulos do livro (${userBook.book.chapterCount})`,
+      );
+    }
+
+    const pagesRead = endPage - startPage;
+    const chaptersRead = endChapter - startChapter;
 
     const session = await this.prisma.readingSession.create({
       data: {
         userBookId,
-        mode: dto.mode ?? TrackingMode.PAGES,
+        mode,
         startPage,
         endPage,
         startChapter,
@@ -351,7 +423,7 @@ export class BooksService {
       },
     });
 
-    let newStatus = userBook.status;
+    let newStatus: UserBookStatus = userBook.status;
     const now = new Date();
 
     if (
@@ -361,7 +433,15 @@ export class BooksService {
       newStatus = UserBookStatus.READING;
     }
 
-    if (userBook.book.pageCount && endPage >= userBook.book.pageCount) {
+    const reachedEnd =
+      (mode === TrackingMode.PAGES &&
+        userBook.book.pageCount != null &&
+        endPage >= userBook.book.pageCount) ||
+      (mode === TrackingMode.CHAPTERS &&
+        userBook.book.chapterCount != null &&
+        endChapter >= userBook.book.chapterCount);
+
+    if (reachedEnd) {
       newStatus = UserBookStatus.COMPLETED;
     }
 
@@ -373,9 +453,16 @@ export class BooksService {
         status: newStatus,
         startedAt:
           userBook.startedAt ??
-          (newStatus === UserBookStatus.READING ? now : undefined),
+          (newStatus === UserBookStatus.READING ||
+          newStatus === UserBookStatus.COMPLETED
+            ? now
+            : undefined),
+        // Preserva a data da primeira conclusão; uma nova data só é
+        // registrada quando o livro é concluído sem finishedAt anterior
+        // (inclusive após reabertura, quando finishedAt foi limpo).
         finishedAt:
-          newStatus === UserBookStatus.COMPLETED ? now : userBook.finishedAt,
+          userBook.finishedAt ??
+          (newStatus === UserBookStatus.COMPLETED ? now : undefined),
       },
     });
 
@@ -385,10 +472,9 @@ export class BooksService {
       readingSessionId: session.id,
     });
 
-    if (
-      userBook.status !== UserBookStatus.COMPLETED &&
-      newStatus === UserBookStatus.COMPLETED
-    ) {
+    // Livros COMPLETED são rejeitados acima, então newStatus=COMPLETED
+    // aqui é sempre uma transição nova — um único evento por conclusão.
+    if (newStatus === UserBookStatus.COMPLETED) {
       await this.notificationsService.createNotification({
         userId,
         type: NotificationType.BOOK_COMPLETED,

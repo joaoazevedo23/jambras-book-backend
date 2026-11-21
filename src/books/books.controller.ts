@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Get,
   Param,
+  ParseEnumPipe,
   Post,
   Query,
   Patch,
@@ -91,7 +92,8 @@ export class BooksController {
   @ApiResponse({ status: 200, description: 'Lista de livros na estante' })
   getUserShelf(
     @GetUserId() userId: string,
-    @Query('status') status?: UserBookStatus,
+    @Query('status', new ParseEnumPipe(UserBookStatus, { optional: true }))
+    status?: UserBookStatus,
   ) {
     return this.booksService.getUserShelf(userId, status);
   }
